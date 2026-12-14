@@ -1,0 +1,82 @@
+--!nonstrict
+--[[
+	KeyboardHandler
+	Binds F1–F9 keyboard shortcuts via UserInputService.
+	Each key triggers a callback registered by the harness entry point.
+
+	F1  Gelidus Normal cast
+	F2  Snarvindur Snap cast
+	F3  Mana shield state
+	F4  Normal block state
+	F5  Run-cast (movement + casting)
+	F6  Reset everything
+	F7  Run automated test suite
+	F8  +20 mana (manual bump)
+	F9  -20 mana (manual drain)
+]]
+
+local UserInputService = game:GetService("UserInputService")
+
+local KeyboardHandler = {}
+KeyboardHandler.__index = KeyboardHandler
+
+function KeyboardHandler.new()
+	local self = setmetatable({}, KeyboardHandler)
+	self._bindings = {}
+	self._connection = nil
+	self._enabled = true
+	return self
+end
+
+function KeyboardHandler:Bind(keyCode, name, callback)
+	self._bindings[keyCode] = {
+		Name = name,
+		Callback = callback,
+	}
+end
+
+function KeyboardHandler:Start()
+	if self._connection then
+		self._connection:Disconnect()
+	end
+
+	self._connection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if gameProcessed then
+			return
+		end
+		if not self._enabled then
+			return
+		end
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+
+		local binding = self._bindings[input.KeyCode]
+		if binding then
+			task.spawn(function()
+				local ok, err = pcall(binding.Callback)
+				if not ok then
+					warn("[KeyboardHandler] Error in " .. binding.Name .. ": " .. tostring(err))
+				end
+			end)
+		end
+	end)
+end
+
+function KeyboardHandler:SetEnabled(enabled)
+	self._enabled = enabled
+end
+
+function KeyboardHandler:Stop()
+	if self._connection then
+		self._connection:Disconnect()
+		self._connection = nil
+	end
+end
+
+function KeyboardHandler:Destroy()
+	self:Stop()
+	table.clear(self._bindings)
+end
+
+return KeyboardHandler
