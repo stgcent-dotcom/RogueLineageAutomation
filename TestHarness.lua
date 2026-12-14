@@ -250,11 +250,19 @@ function TestHarness:_bindKeyboard()
 		self.ui:SetActiveTest("None")
 	end)
 
-	-- F3: Mana shield
+	-- F3: Mana shield (needs spell equipped + mana)
 	kb:Bind(Enum.KeyCode.F3, "Mana Shield", function()
 		self:_log("F3: Mana Shield")
 		self.ui:SetActiveTest("Mana Shield")
+		-- Shield requires a spell tool on the character — equip one
+		if not self:_ensureEquipped("Gelidus") then
+			self:_log("No spell to equip — shield unavailable")
+			self.ui:SetActiveTest("None")
+			return
+		end
 		if self.blockingManager then
+			local predicted = self.blockingManager:PredictBlockKind()
+			self:_log("Block prediction: " .. tostring(predicted))
 			self.blockingManager:RequestBlock("Defend")
 		end
 		task.wait(3)
