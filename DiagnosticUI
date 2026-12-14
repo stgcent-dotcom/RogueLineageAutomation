@@ -1,0 +1,332 @@
+--!nonstrict
+--[[
+	DiagnosticUI
+	Dark-themed compact ScreenGui for the test harness.
+	Shows simulated mana, character state, spell, cast type,
+	blocking/shielding/movement states, active test command,
+	and a scrolling event log.
+
+	Does NOT touch production modules. Reads state via callbacks
+	wired by the harness entry point.
+]]
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local DiagnosticUI = {}
+DiagnosticUI.__index = DiagnosticUI
+
+-- Color palette
+local COLORS = {
+	Background = Color3.fromRGB(18, 18, 24),
+	Panel = Color3.fromRGB(28, 28, 38),
+	Border = Color3.fromRGB(48, 48, 64),
+	Text = Color3.fromRGB(220, 220, 230),
+	TextDim = Color3.fromRGB(140, 140, 160),
+	Accent = Color3.fromRGB(80, 160, 255),
+	Green = Color3.fromRGB(80, 220, 120),
+	Yellow = Color3.fromRGB(240, 200, 60),
+	Red = Color3.fromRGB(240, 80, 80),
+	Orange = Color3.fromRGB(240, 140, 40),
+}
+
+function DiagnosticUI.new()
+	local self = setmetatable({}, DiagnosticUI)
+
+	self._screenGui = nil
+	self._labels = {}
+	self._logEntries = {}
+	self._maxLogEntries = 40
+	self._logFrame = nil
+	self._logLayout = nil
+
+	return self
+end
+
+---------------------------------------------------------------------------
+-- Build the UI
+---------------------------------------------------------------------------
+function DiagnosticUI:Create()
+	if self._screenGui then
+		self._screenGui:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "TestHarnessUI"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 100
+	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	self._screenGui = gui
+
+	-- Main frame
+	local main = self:_makeFrame(gui, "MainFrame", UDim2.new(0, 340, 0, 560), UDim2.new(1, -350, 0, 10))
+	main.BackgroundColor3 = COLORS.Background
+	main.BorderSizePixel = 0
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = main
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = COLORS.Border
+	stroke.Thickness = 1
+	stroke.Parent = main
+
+	-- Title
+	local title = self:_makeLabel(main, "Title", UDim2.new(1, -20, 0, 28), UDim2.new(0, 10, 0, 8))
+	title.Text = "TEST HARNESS"
+	title.TextColor3 = COLORS.Accent
+	title.TextSize = 16
+	title.Font = Enum.Font.GothamBold
+	title.TextXAlignment = Enum.TextXAlignment.Left
+
+	local yOffset = 42
+
+	-- State panel
+	yOffset = self:_buildStatePanel(main, yOffset)
+
+	-- Controls hint
+	yOffset = self:_buildControlsHint(main, yOffset)
+
+	-- Event log
+	self:_buildLogPanel(main, yOffset)
+
+	return gui
+end
+
+---------------------------------------------------------------------------
+-- State panel: rows of key/value pairs
+---------------------------------------------------------------------------
+function DiagnosticUI:_buildStatePanel(parent, startY)
+	local panel = self:_makeFrame(parent, "StatePanel", UDim2.new(1, -20, 0, 220), UDim2.new(0, 10, 0, startY))
+	panel.BackgroundColor3 = COLORS.Panel
+
+	local panelCorner = Instance.new("UICorner")
+	panelCorner.CornerRadius = UDim.new(0, 6)
+	panelCorner.Parent = panel
+
+	local rows = {
+		{ key = "Mana", id = "mana", default = "0 / 100" },
+		{ key = "ManaState", id = "manaState", default = "Idle" },
+		{ key = "Spell", id = "spell", default = "None" },
+		{ key = "CastType", id = "castType", default = "—" },
+		{ key = "Blocking", id = "blocking", default = "Idle" },
+		{ key = "Shielding", id = "shielding", default = "No" },
+		{ key = "Moving", id = "moving", default = "No" },
+		{ key = "Danger", id = "danger", default = "0.00" },
+		{ key = "Casting", id = "casting", default = "No" },
+		{ key = "ActiveTest", id = "activeTest", default = "None" },
+	}
+
+	local rowH = 20
+	local gap = 2
+	for i, row in ipairs(rows) do
+		local y = 6 + (i - 1) * (rowH + gap)
+
+		local keyLabel = self:_makeLabel(panel, "Key_" .. row.id, UDim2.new(0, 100, 0, rowH), UDim2.new(0, 10, 0, y))
+		keyLabel.Text = row.key
+		keyLabel.TextColor3 = COLORS.TextDim
+		keyLabel.TextSize = 13
+		keyLabel.Font = Enum.Font.GothamMedium
+		keyLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+		local valLabel = self:_makeLabel(panel, "Val_" .. row.id, UDim2.new(1, -120, 0, rowH), UDim2.new(0, 110, 0, y))
+		valLabel.Text = row.default
+		valLabel.TextColor3 = COLORS.Text
+		valLabel.TextSize = 13
+		valLabel.Font = Enum.Font.GothamMedium
+		valLabel.TextXAlignment = Enum.TextXAlignment.Left
+		self._labels[row.id] = valLabel
+	end
+
+	return startY + 226
+end
+
+---------------------------------------------------------------------------
+-- Controls hint bar
+---------------------------------------------------------------------------
+function DiagnosticUI:_buildControlsHint(parent, startY)
+	local panel = self:_makeFrame(parent, "ControlsPanel", UDim2.new(1, -20, 0, 54), UDim2.new(0, 10, 0, startY))
+	panel.BackgroundColor3 = COLORS.Panel
+
+	local panelCorner = Instance.new("UICorner")
+	panelCorner.CornerRadius = UDim.new(0, 6)
+	panelCorner.Parent = panel
+
+	local hint = self:_makeLabel(panel, "ControlsHint", UDim2.new(1, -16, 1, -8), UDim2.new(0, 8, 0, 4))
+	hint.Text = "F1 Gelidus  F2 Snarvindur  F3 Shield  F4 Block  F5 RunCast\nF6 Reset  F7 AutoTest  F8 +Mana  F9 -Mana"
+	hint.TextColor3 = COLORS.TextDim
+	hint.TextSize = 11
+	hint.Font = Enum.Font.GothamMedium
+	hint.TextXAlignment = Enum.TextXAlignment.Center
+	hint.TextWrapped = true
+
+	return startY + 60
+end
+
+---------------------------------------------------------------------------
+-- Event log panel
+---------------------------------------------------------------------------
+function DiagnosticUI:_buildLogPanel(parent, startY)
+	local panel = self:_makeFrame(parent, "LogPanel", UDim2.new(1, -20, 1, -(startY + 10)), UDim2.new(0, 10, 0, startY))
+	panel.BackgroundColor3 = COLORS.Panel
+	panel.ClipsDescendants = true
+
+	local panelCorner = Instance.new("UICorner")
+	panelCorner.CornerRadius = UDim.new(0, 6)
+	panelCorner.Parent = panel
+
+	local logHeader = self:_makeLabel(panel, "LogHeader", UDim2.new(1, -16, 0, 18), UDim2.new(0, 8, 0, 4))
+	logHeader.Text = "EVENT LOG"
+	logHeader.TextColor3 = COLORS.Accent
+	logHeader.TextSize = 11
+	logHeader.Font = Enum.Font.GothamBold
+	logHeader.TextXAlignment = Enum.TextXAlignment.Left
+
+	-- Scrolling frame for log entries
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Name = "LogScroll"
+	scroll.Size = UDim2.new(1, -8, 1, -26)
+	scroll.Position = UDim2.new(0, 4, 0, 24)
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 4
+	scroll.ScrollBarImageColor3 = COLORS.Border
+	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroll.Parent = panel
+	self._logFrame = scroll
+
+	local layout = Instance.new("UIListLayout")
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 1)
+	layout.Parent = scroll
+	self._logLayout = layout
+end
+
+---------------------------------------------------------------------------
+-- Public state setters
+---------------------------------------------------------------------------
+function DiagnosticUI:SetValue(id, text, color)
+	local label = self._labels[id]
+	if label then
+		label.Text = tostring(text)
+		if color then
+			label.TextColor3 = color
+		else
+			label.TextColor3 = COLORS.Text
+		end
+	end
+end
+
+function DiagnosticUI:SetMana(current, max)
+	local pct = max > 0 and (current / max) or 0
+	local color = COLORS.Green
+	if pct < 0.3 then
+		color = COLORS.Red
+	elseif pct < 0.6 then
+		color = COLORS.Yellow
+	end
+	self:SetValue("mana", string.format("%d / %d", current, max), color)
+end
+
+function DiagnosticUI:SetActiveTest(name)
+	local color = name == "None" and COLORS.TextDim or COLORS.Yellow
+	self:SetValue("activeTest", name, color)
+end
+
+---------------------------------------------------------------------------
+-- Event log
+---------------------------------------------------------------------------
+function DiagnosticUI:Log(message, color)
+	if not self._logFrame then
+		return
+	end
+
+	color = color or COLORS.TextDim
+
+	local order = #self._logEntries + 1
+	local timestamp = string.format("[%.1f]", os.clock() % 1000)
+
+	local entry = Instance.new("TextLabel")
+	entry.Name = "LogEntry_" .. order
+	entry.Size = UDim2.new(1, -4, 0, 14)
+	entry.BackgroundTransparency = 1
+	entry.Text = timestamp .. " " .. message
+	entry.TextColor3 = color
+	entry.TextSize = 11
+	entry.Font = Enum.Font.RobotoMono
+	entry.TextXAlignment = Enum.TextXAlignment.Left
+	entry.TextTruncate = Enum.TextTruncate.AtEnd
+	entry.LayoutOrder = order
+	entry.Parent = self._logFrame
+
+	table.insert(self._logEntries, entry)
+
+	-- Trim old entries
+	while #self._logEntries > self._maxLogEntries do
+		local old = table.remove(self._logEntries, 1)
+		if old.Parent then
+			old:Destroy()
+		end
+	end
+
+	-- Auto-scroll to bottom
+	task.defer(function()
+		if self._logFrame and self._logFrame.Parent then
+			self._logFrame.CanvasPosition = Vector2.new(0, math.huge)
+		end
+	end)
+end
+
+function DiagnosticUI:ClearLog()
+	for _, entry in ipairs(self._logEntries) do
+		if entry.Parent then
+			entry:Destroy()
+		end
+	end
+	table.clear(self._logEntries)
+end
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+function DiagnosticUI:_makeFrame(parent, name, size, pos)
+	local frame = Instance.new("Frame")
+	frame.Name = name
+	frame.Size = size
+	frame.Position = pos
+	frame.BackgroundColor3 = COLORS.Panel
+	frame.BorderSizePixel = 0
+	frame.Parent = parent
+	return frame
+end
+
+function DiagnosticUI:_makeLabel(parent, name, size, pos)
+	local label = Instance.new("TextLabel")
+	label.Name = name
+	label.Size = size
+	label.Position = pos
+	label.BackgroundTransparency = 1
+	label.TextColor3 = COLORS.Text
+	label.TextSize = 13
+	label.Font = Enum.Font.GothamMedium
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = parent
+	return label
+end
+
+function DiagnosticUI:Destroy()
+	if self._screenGui then
+		self._screenGui:Destroy()
+		self._screenGui = nil
+	end
+	table.clear(self._labels)
+	table.clear(self._logEntries)
+end
+
+-- Expose colors for external use
+DiagnosticUI.Colors = COLORS
+
+return DiagnosticUI
