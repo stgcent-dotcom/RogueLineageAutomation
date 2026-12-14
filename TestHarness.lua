@@ -75,7 +75,8 @@ function TestHarness:Init()
 	-- 2. SpellCaster
 	self.spellCaster = SpellCasterModule.new(self.manaManager)
 	self:_hookRemotes(self.spellCaster, "SpellCaster")
-	self:_log("SpellCaster created")
+	self.spellCaster:Start()
+	self:_log("SpellCaster created and started")
 
 	-- 3. BlockingManager
 	self.blockingManager = BlockingManagerModule.new(self.manaManager)
@@ -125,6 +126,74 @@ function TestHarness:_hookRemotes(module, sourceName)
 end
 
 ---------------------------------------------------------------------------
+-- Wait for PreparationComplete before casting. Kills the charge loop.
+---------------------------------------------------------------------------
+function TestHarness:_prepareAndCast(spellName, castType)
+	local mm = self.manaManager
+	local sc = self.spellCaster
+	if not mm or not sc then
+		self:_log("Missing ManaManager or SpellCaster")
+		return false
+	end
+
+	-- Start the preparation (triggers charge cycle)
+	mm:PrepareSpell(spellName, castType)
+
+	-- Check if already ready (mana already in range, not charging)
+	local _, _, isReady = mm:GetPreparation()
+	if isReady then
+		self:_log("Already ready — casting immediately")
+		local ok, err = sc:Cast(spellName, castType)
+		if ok then
+			self:_log("Cast fired: " .. spellName .. " " .. castType)
+		else
+			self:_log("Cast failed: " .. tostring(err))
+		end
+		mm:CancelPreparation("cast attempted")
+		return ok
+	end
+
+	-- Wait for PreparationComplete signal (mana reaches range, charging stops)
+	local ready = false
+	local conn
+	conn = mm.PreparationComplete:Connect(function(spell, ct)
+		if spell == spellName and ct == castType then
+			ready = true
+		end
+	end)
+
+	local timeout = os.clock() + 12
+	while not ready and os.clock() < timeout do
+		-- Bail if preparation was cancelled externally (F6 reset)
+		if not mm:GetPreparation() then
+			self:_log("Preparation cancelled externally")
+			conn:Disconnect()
+			return false
+		end
+		task.wait(0.05)
+	end
+	conn:Disconnect()
+
+	if not ready then
+		self:_log("Preparation timed out after 12s")
+		mm:CancelPreparation("timeout")
+		return false
+	end
+
+	-- Mana is in range, charging stopped — cast now
+	local ok, err = sc:Cast(spellName, castType)
+	if ok then
+		self:_log("Cast fired: " .. spellName .. " " .. castType)
+	else
+		self:_log("Cast failed: " .. tostring(err))
+	end
+
+	-- Kill the preparation so charge loop stops
+	mm:CancelPreparation("cast attempted")
+	return ok
+end
+
+---------------------------------------------------------------------------
 -- Keyboard bindings — real actions, real remotes
 ---------------------------------------------------------------------------
 function TestHarness:_bindKeyboard()
@@ -134,12 +203,8 @@ function TestHarness:_bindKeyboard()
 	kb:Bind(Enum.KeyCode.F1, "Gelidus Normal", function()
 		self:_log("F1: Gelidus Normal")
 		self.ui:SetActiveTest("Gelidus Normal")
-		self.manaManager:PrepareSpell("Gelidus", "Normal")
-		task.wait(0.3)
-		if self.spellCaster then
-			self.spellCaster:Cast("Gelidus", "Normal")
-		end
-		task.wait(1.5)
+		self:_prepareAndCast("Gelidus", "Normal")
+		task.wait(0.5)
 		self.ui:SetActiveTest("None")
 	end)
 
@@ -147,12 +212,8 @@ function TestHarness:_bindKeyboard()
 	kb:Bind(Enum.KeyCode.F2, "Snarvindur Snap", function()
 		self:_log("F2: Snarvindur Snap")
 		self.ui:SetActiveTest("Snarvindur Snap")
-		self.manaManager:PrepareSpell("Snarvindur", "Snap")
-		task.wait(0.3)
-		if self.spellCaster then
-			self.spellCaster:Cast("Snarvindur", "Snap")
-		end
-		task.wait(1.5)
+		self:_prepareAndCast("Snarvindur", "Snap")
+		task.wait(0.5)
 		self.ui:SetActiveTest("None")
 	end)
 
@@ -189,12 +250,8 @@ function TestHarness:_bindKeyboard()
 		self:_log("F5: Run-Cast")
 		self.ui:SetActiveTest("Run-Cast")
 		self.manaManager:SetMobilityRequired(true)
-		self.manaManager:PrepareSpell("Gelidus", "Normal")
-		task.wait(0.3)
-		if self.spellCaster then
-			self.spellCaster:Cast("Gelidus", "Normal")
-		end
-		task.wait(1.5)
+		self:_prepareAndCast("Gelidus", "Normal")
+		task.wait(0.5)
 		self.manaManager:SetMobilityRequired(false)
 		self.ui:SetActiveTest("None")
 	end)
