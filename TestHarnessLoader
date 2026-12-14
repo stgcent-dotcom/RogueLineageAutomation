@@ -1,0 +1,124 @@
+--!nonstrict
+--[[
+	TestHarnessLoader (Live)
+	Single loadstring script. Pulls ALL modules from GitHub and boots the harness.
+	No mocks. Runs against real game state in a private server.
+
+	Execute this one line in your executor:
+	loadstring(game:HttpGet("https://raw.githubusercontent.com/stgcent-dotcom/RogueLineageAutomation/main/TestHarnessLoader.lua"))()
+]]
+
+local REPO_BASE = "https://raw.githubusercontent.com/stgcent-dotcom/RogueLineageAutomation/main"
+
+-- Production modules first (dependencies), then test modules
+local FILES = {
+	-- Production
+	{ Name = "Signal",           Path = "/Signal.lua" },
+	{ Name = "Util",             Path = "/Util.lua" },
+	{ Name = "Logger",           Path = "/Logger.lua" },
+	{ Name = "ManaManager",      Path = "/ManaManager.lua" },
+	{ Name = "SpellCaster",      Path = "/SpellCaster.lua" },
+	{ Name = "BlockingManager",  Path = "/BlockingManager.lua" },
+	-- Test harness
+	{ Name = "DiagnosticUI",     Path = "/tests/DiagnosticUI.lua" },
+	{ Name = "KeyboardHandler",  Path = "/tests/KeyboardHandler.lua" },
+	{ Name = "AutomatedTests",   Path = "/tests/AutomatedTests.lua" },
+	{ Name = "TestHarness",      Path = "/tests/TestHarness.lua" },
+}
+
+---------------------------------------------------------------------------
+-- HTTP fetch (supports multiple executor environments)
+---------------------------------------------------------------------------
+local function fetch(url)
+	-- game:HttpGet (common in executor environments)
+	if game and game.HttpGet then
+		local ok, result = pcall(game.HttpGet, game, url)
+		if ok and result and #result > 0 then
+			return result
+		end
+	end
+
+	-- syn.request / request / http_request
+	local requestFn = (syn and syn.request) or request or http_request or (http and http.request)
+	if requestFn then
+		local ok, response = pcall(requestFn, { Url = url, Method = "GET" })
+		if ok and response and response.Body and #response.Body > 0 then
+			return response.Body
+		end
+	end
+
+	-- HttpService (requires HttpEnabled in Studio game settings)
+	local httpOk, HttpService = pcall(game.GetService, game, "HttpService")
+	if httpOk and HttpService then
+		local ok, result = pcall(HttpService.GetAsync, HttpService, url)
+		if ok and result and #result > 0 then
+			return result
+		end
+	end
+
+	return nil
+end
+
+---------------------------------------------------------------------------
+-- Module container
+---------------------------------------------------------------------------
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local container = Instance.new("Folder")
+container.Name = "TestHarnessModules"
+container.Parent = LocalPlayer.PlayerGui
+
+print("[Loader] Fetching modules from GitHub...")
+
+for _, file in ipairs(FILES) do
+	local url = REPO_BASE .. file.Path
+	print("[Loader] Fetching " .. file.Name .. "...")
+
+	local source = fetch(url)
+	if not source then
+		warn("[Loader] FAILED to fetch " .. file.Name .. " from " .. url)
+		warn("[Loader] Make sure the files exist on GitHub")
+		return
+	end
+
+	local mod = Instance.new("ModuleScript")
+	mod.Name = file.Name
+	mod.Source = source
+	mod.Parent = container
+
+	print("[Loader] Loaded " .. file.Name .. " (" .. #source .. " bytes)")
+end
+
+print("[Loader] All modules fetched. Booting harness...")
+
+---------------------------------------------------------------------------
+-- Boot — patch script.Parent → container, then loadstring
+---------------------------------------------------------------------------
+local harnessModule = container:FindFirstChild("TestHarness")
+if not harnessModule then
+	warn("[Loader] TestHarness module missing")
+	return
+end
+
+local harnessSource = harnessModule.Source
+
+-- Patch script.Parent references to point at our container
+harnessSource = harnessSource:gsub(
+	"script%.Parent",
+	'game:GetService("Players").LocalPlayer.PlayerGui:FindFirstChild("TestHarnessModules")'
+)
+
+local fn, err = loadstring(harnessSource, "TestHarness")
+if not fn then
+	warn("[Loader] Failed to compile TestHarness: " .. tostring(err))
+	return
+end
+
+local ok, runErr = pcall(fn)
+if not ok then
+	warn("[Loader] TestHarness error: " .. tostring(runErr))
+	return
+end
+
+print("[Loader] Test harness is live. F1-F9 for controls.")
