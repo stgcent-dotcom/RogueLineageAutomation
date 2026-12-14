@@ -307,13 +307,14 @@ function TestHarness:_bindKeyboard()
 		self.ui:SetActiveTest("None")
 	end)
 
-	-- F3: Mana shield (equip spell + block — user manages their own mana)
+	-- F3: Mana shield (equip spell + charge if needed + block)
 	kb:Bind(Enum.KeyCode.F3, "Mana Shield", function()
 		self:_log("F3: Mana Shield")
 		self.ui:SetActiveTest("Mana Shield")
+		local mm = self.manaManager
 		local bm = self.blockingManager
-		if not bm then
-			self:_log("No BlockingManager")
+		if not mm or not bm then
+			self:_log("Missing ManaManager or BlockingManager")
 			self.ui:SetActiveTest("None")
 			return
 		end
@@ -322,6 +323,21 @@ function TestHarness:_bindKeyboard()
 			self:_log("No spell to equip — shield unavailable")
 			self.ui:SetActiveTest("None")
 			return
+		end
+		-- Shield requires mana — charge to threshold if not enough
+		local shieldMin = bm:GetShieldMinMana() or 25
+		local currentMana = mm:GetMana() or 0
+		if currentMana < shieldMin then
+			self:_log(string.format("Mana %d < shield min %d — charging", currentMana, shieldMin))
+			mm:StartCharging("shield")
+			local timeout = os.clock() + 8
+			while (mm:GetMana() or 0) < shieldMin and os.clock() < timeout do
+				task.wait(0.05)
+			end
+			mm:StopCharging("shield ready")
+			if (mm:GetMana() or 0) < shieldMin then
+				self:_log("Could not reach shield mana — blocking as normal")
+			end
 		end
 		local predicted = bm:PredictBlockKind()
 		self:_log("Block prediction: " .. tostring(predicted))
@@ -346,7 +362,7 @@ function TestHarness:_bindKeyboard()
 		if bm.State ~= "Idle" then
 			bm:ReleaseBlock()
 			self:_log("Released existing block")
-			task.wait(0.1)
+			task.wait()
 		end
 		-- Unequip any spell so the game gives normal block, not shield
 		local character = LocalPlayer.Character
@@ -354,7 +370,7 @@ function TestHarness:_bindKeyboard()
 		if humanoid then
 			humanoid:UnequipTools()
 			self:_log("Unequipped tools for normal block")
-			task.wait(0.1)
+			task.wait()
 		end
 		bm:RequestBlock("Defend")
 		self:_log("Normal Block active")
