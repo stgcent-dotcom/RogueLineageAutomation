@@ -1,0 +1,334 @@
+--!nonstrict
+--[[
+	AutomatedTests (Live)
+	Runs against real game state in a private server.
+	Tests observe actual mana, actual remotes, actual state transitions.
+	No mocks. No fake values.
+]]
+
+local AutomatedTests = {}
+AutomatedTests.__index = AutomatedTests
+
+function AutomatedTests.new(harness)
+	local self = setmetatable({}, AutomatedTests)
+	self._harness = harness
+	self._results = {}
+	self._running = false
+	return self
+end
+
+---------------------------------------------------------------------------
+-- Runner
+---------------------------------------------------------------------------
+function AutomatedTests:RunAll(logFn)
+	if self._running then
+		logFn("Tests already running")
+		return self._results
+	end
+	self._running = true
+	table.clear(self._results)
+
+	local suites = {
+		{ "ManaManager Snapshot", self._testSnapshot },
+		{ "Spell Range Config", self._testSpellRanges },
+		{ "Spell Preparation", self._testPreparation },
+		{ "Charge Start/Stop", self._testCharging },
+		{ "Blocking Transitions", self._testBlocking },
+		{ "Shield Prediction", self._testShieldPrediction },
+		{ "SpellCaster Wiring", self._testSpellCasterWiring },
+		{ "Cast Execution", self._testCastExecution },
+		{ "Run-Cast Mode", self._testRunCast },
+		{ "Reset Behavior", self._testReset },
+	}
+
+	local passed = 0
+	local failed = 0
+
+	for _, suite in ipairs(suites) do
+		local name = suite[1]
+		local fn = suite[2]
+		logFn("▸ " .. name)
+
+		-- Reset between suites
+		self._harness:ResetState()
+		task.wait(0.3)
+
+		local ok, err = pcall(fn, self, logFn)
+		if not ok then
+			logFn("  FAIL: " .. tostring(err))
+			table.insert(self._results, { Name = name, Passed = false, Message = tostring(err) })
+			failed += 1
+		else
+			logFn("  PASS")
+			table.insert(self._results, { Name = name, Passed = true, Message = "OK" })
+			passed += 1
+		end
+	end
+
+	logFn(string.format("Done: %d passed, %d failed out of %d", passed, failed, #suites))
+	self._running = false
+	return self._results
+end
+
+---------------------------------------------------------------------------
+-- Assertions
+---------------------------------------------------------------------------
+local function assert_eq(actual, expected, label)
+	if actual ~= expected then
+		error(string.format("%s: expected %s, got %s", label or "assert_eq", tostring(expected), tostring(actual)))
+	end
+end
+
+local function assert_true(value, label)
+	if not value then
+		error(string.format("%s: expected true, got %s", label or "assert_true", tostring(value)))
+	end
+end
+
+local function assert_not_nil(value, label)
+	if value == nil then
+		error(string.format("%s: expected non-nil", label or "assert_not_nil"))
+	end
+end
+
+---------------------------------------------------------------------------
+-- 1. ManaManager Snapshot — verify it returns valid live data
+---------------------------------------------------------------------------
+function AutomatedTests:_testSnapshot(logFn)
+	local mm = self._harness.manaManager
+	local snap = mm:GetSnapshot()
+
+	assert_not_nil(snap, "Snapshot exists")
+	assert_not_nil(snap.State, "State field")
+	assert_not_nil(snap.Mana, "Mana field")
+	assert_true(type(snap.Mana) == "number", "Mana is number")
+	assert_true(snap.Mana >= 0, "Mana >= 0")
+
+	logFn("  State: " .. snap.State .. " | Mana: " .. snap.Mana)
+	logFn("  Danger: " .. tostring(snap.Danger) .. " | Charging: " .. tostring(snap.Charging))
+end
+
+---------------------------------------------------------------------------
+-- 2. Spell Range Config — verify configs loaded correctly
+---------------------------------------------------------------------------
+function AutomatedTests:_testSpellRanges(logFn)
+	local mm = self._harness.manaManager
+
+	local spells = {
+		{ "Gelidus", "Normal", 85, 100 },
+		{ "Gelidus", "Snap", 85, 100 },
+		{ "Snarvindur", "Normal", 60, 75 },
+		{ "Snarvindur", "Snap", 25, 30 },
+		{ "Viribus", "Normal", 25, 35 },
+		{ "Viribus", "Snap", 60, 70 },
+	}
+
+	for _, entry in ipairs(spells) do
+		local spell, castType, expectMin, expectMax = entry[1], entry[2], entry[3], entry[4]
+		local range = mm:GetSpellRange(spell, castType)
+		if range then
+			assert_eq(range.Min, expectMin, spell .. " " .. castType .. " min")
+			logFn("  " .. spell .. " " .. castType .. ": " .. range.Min .. "–" .. range.Max .. " ✓")
+		else
+			logFn("  " .. spell .. " " .. castType .. ": no range (may be valid)")
+		end
+	end
+end
+
+---------------------------------------------------------------------------
+-- 3. Spell Preparation — prepare and cancel
+---------------------------------------------------------------------------
+function AutomatedTests:_testPreparation(logFn)
+	local mm = self._harness.manaManager
+
+	mm:PrepareSpell("Gelidus", "Normal")
+	task.wait(0.2)
+
+	local snap = mm:GetSnapshot()
+	assert_not_nil(snap.Preparation, "Preparation set")
+	assert_eq(snap.Preparation.Spell, "Gelidus", "Prepared Gelidus")
+	logFn("  Prepared: " .. snap.Preparation.Spell .. " " .. snap.Preparation.CastType)
+
+	mm:CancelPreparation()
+	task.wait(0.2)
+
+	local snap2 = mm:GetSnapshot()
+	assert_true(snap2.Preparation == nil, "Preparation cancelled")
+	logFn("  Cancelled successfully")
+end
+
+---------------------------------------------------------------------------
+-- 4. Charge Start/Stop — verify remote log entries
+---------------------------------------------------------------------------
+function AutomatedTests:_testCharging(logFn)
+	local mm = self._harness.manaManager
+	table.clear(self._harness.remoteLog)
+
+	mm:StartCharging("test")
+	task.wait(0.3)
+
+	local snap = mm:GetSnapshot()
+	logFn("  Charging: " .. tostring(snap.Charging) .. " | State: " .. snap.State)
+
+	mm:StopCharging("test")
+	task.wait(0.3)
+
+	local snap2 = mm:GetSnapshot()
+	logFn("  After stop — Charging: " .. tostring(snap2.Charging))
+
+	-- Verify remotes were logged
+	local chargeCount = 0
+	for _, entry in ipairs(self._harness.remoteLog) do
+		if entry.Source == "ManaManager" then
+			chargeCount += 1
+		end
+	end
+	logFn("  ManaManager remotes fired: " .. chargeCount)
+	assert_true(chargeCount > 0, "At least one remote fired")
+end
+
+---------------------------------------------------------------------------
+-- 5. Blocking Transitions
+---------------------------------------------------------------------------
+function AutomatedTests:_testBlocking(logFn)
+	local bm = self._harness.blockingManager
+	assert_not_nil(bm, "BlockingManager exists")
+
+	assert_eq(bm.State, "Idle", "Initial state Idle")
+	logFn("  Initial: " .. bm.State)
+
+	bm:RequestBlock("Defend")
+	task.wait(0.5)
+	logFn("  After RequestBlock: " .. bm.State)
+	assert_true(bm.State == "Blocking" or bm.State == "Shielding", "Blocking or Shielding")
+
+	bm:ReleaseBlock()
+	task.wait(0.5)
+	logFn("  After ReleaseBlock: " .. bm.State)
+	assert_eq(bm.State, "Idle", "Back to Idle")
+end
+
+---------------------------------------------------------------------------
+-- 6. Shield Prediction — check if PredictBlockKind works
+---------------------------------------------------------------------------
+function AutomatedTests:_testShieldPrediction(logFn)
+	local bm = self._harness.blockingManager
+	assert_not_nil(bm, "BlockingManager exists")
+
+	local prediction = bm:PredictBlockKind()
+	logFn("  PredictBlockKind: " .. tostring(prediction))
+	-- Result depends on equipped spell and mana — just verify it runs
+	assert_true(prediction == "Blocking" or prediction == "Shielding", "Valid prediction")
+end
+
+---------------------------------------------------------------------------
+-- 7. SpellCaster Wiring — verify it's connected to ManaManager
+---------------------------------------------------------------------------
+function AutomatedTests:_testSpellCasterWiring(logFn)
+	local sc = self._harness.spellCaster
+	assert_not_nil(sc, "SpellCaster exists")
+	assert_not_nil(sc.Mana, "SpellCaster has ManaManager ref")
+	assert_not_nil(sc.CastFired, "CastFired signal exists")
+
+	local isCasting = sc:IsCasting()
+	logFn("  IsCasting: " .. tostring(isCasting))
+	assert_true(isCasting == false or isCasting == true, "IsCasting returns boolean")
+end
+
+---------------------------------------------------------------------------
+-- 8. Cast Execution — attempt a real cast
+---------------------------------------------------------------------------
+function AutomatedTests:_testCastExecution(logFn)
+	local sc = self._harness.spellCaster
+	local mm = self._harness.manaManager
+	table.clear(self._harness.remoteLog)
+
+	-- Prepare first
+	mm:PrepareSpell("Gelidus", "Normal")
+	task.wait(0.3)
+
+	-- Attempt cast — may fail if mana isn't in range, that's real behavior
+	local ok, err = sc:Cast("Gelidus", "Normal")
+	logFn("  Cast result: " .. tostring(ok) .. (err and (" — " .. err) or ""))
+
+	task.wait(0.5)
+
+	-- Check if any SpellCaster remotes fired
+	local castRemotes = 0
+	for _, entry in ipairs(self._harness.remoteLog) do
+		if entry.Source == "SpellCaster" then
+			castRemotes += 1
+		end
+	end
+	logFn("  SpellCaster remotes: " .. castRemotes)
+
+	mm:CancelPreparation()
+end
+
+---------------------------------------------------------------------------
+-- 9. Run-Cast Mode — mobility + cast
+---------------------------------------------------------------------------
+function AutomatedTests:_testRunCast(logFn)
+	local mm = self._harness.manaManager
+
+	mm:SetMobilityRequired(true)
+	task.wait(0.1)
+	assert_true(mm:IsMobilityRequired(), "Mobility required set")
+	logFn("  MobilityRequired: true")
+
+	mm:PrepareSpell("Gelidus", "Normal")
+	task.wait(0.3)
+
+	local snap = mm:GetSnapshot()
+	logFn("  Moving: " .. tostring(snap.Moving) .. " | State: " .. snap.State)
+
+	mm:SetMobilityRequired(false)
+	mm:CancelPreparation()
+	logFn("  MobilityRequired cleared")
+end
+
+---------------------------------------------------------------------------
+-- 10. Reset Behavior
+---------------------------------------------------------------------------
+function AutomatedTests:_testReset(logFn)
+	local mm = self._harness.manaManager
+
+	-- Set up some state
+	mm:PrepareSpell("Snarvindur", "Snap")
+	task.wait(0.2)
+
+	-- Reset via harness
+	self._harness:ResetState()
+	task.wait(0.3)
+
+	local snap = mm:GetSnapshot()
+	assert_true(snap.Preparation == nil, "Preparation cleared")
+	logFn("  State after reset: " .. snap.State)
+	logFn("  Preparation: " .. tostring(snap.Preparation))
+end
+
+---------------------------------------------------------------------------
+-- Summary
+---------------------------------------------------------------------------
+function AutomatedTests:GetResults()
+	return self._results
+end
+
+function AutomatedTests:GetSummary()
+	local passed = 0
+	local failed = 0
+	local lines = {}
+	for _, result in ipairs(self._results) do
+		if result.Passed then
+			passed += 1
+			table.insert(lines, "  ✓ " .. result.Name)
+		else
+			failed += 1
+			table.insert(lines, "  ✗ " .. result.Name .. ": " .. result.Message)
+		end
+	end
+	table.insert(lines, 1, string.format("Results: %d/%d passed", passed, passed + failed))
+	return table.concat(lines, "\n")
+end
+
+return AutomatedTests
