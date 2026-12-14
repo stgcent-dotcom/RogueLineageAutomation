@@ -1,0 +1,105 @@
+# Rogue Lineage Bot
+
+A modular Luau controller for an authorized private testing environment. Each system (mana, casting, blocking, movement, combat…) is its own module with one job. A small main controller wires them together.
+
+> **Scope rules**
+> - Built for authorized private testing only. This repository stays **private**.
+> - No anti-cheat evasion or concealment features.
+> - Game mechanics are marked **CONFIRMED** (observed in testing) or **UNVERIFIED** (assumed or estimated). Unverified values stay configurable and are never silently treated as fact.
+
+---
+
+## Status
+
+| Module | Responsibility | Status |
+|---|---|---|
+| ManaManager | Track mana, prepare mana for a spell (Normal/Snap ranges), plan around decay | Implemented, needs in-game measurement |
+| SpellCaster | Find the spell tool and fire the confirmed cast remotes (press / release) | Implemented |
+| BlockingManager | Normal blocking and mana shielding (`Defend` / `Preserve`) | Implemented |
+| Core (Signal, Logger, Util, CharacterContext) | Shared plumbing used by every module | Planned (first refactor) |
+| InputArbiter | Tracks which module owns which input, so nothing releases an input another module needs | Planned |
+| MovementManager | Run blocking, spell-cast running | Planned |
+| TargetManager | Current target, distance and relevant combat state | Planned |
+| ClassManager | Class detection and verified ability database | Planned |
+| CombatManager | Attacks, defence, spell use, combos, disengaging | Planned |
+| DecisionManager | Chooses the next action from all available information | Planned |
+
+---
+
+## Repository layout
+
+```text
+README.md                  This file
+docs/
+  ARCHITECTURE.md          How modules depend on and talk to each other
+  MECHANICS.md             Every observed game mechanic, marked CONFIRMED or UNVERIFIED
+  CHANGELOG.md             What changed, per version
+src/
+  Main.lua                 Builds every module, wires them together, starts and stops them
+  Config/                  Game data and tunable numbers. No logic.
+    Spells.lua             Mana ranges per spell and cast type
+    Remotes.lua            Confirmed remote names and arguments
+    Timings.lua            Movement technique timings, update intervals
+    Settings.lua           Debug flags and decision thresholds
+  Core/                    Shared building blocks. No game decisions.
+    Signal.lua             Event objects (Connect / Fire)
+    Logger.lua             Prefixed debug logging that records *why* a decision was made
+    Util.lua               Small helpers (config merging)
+    CharacterContext.lua   Finds workspace.Live[character], the Network remote and Mana; handles respawns
+    InputArbiter.lua       Input ownership and conflict prevention
+  Managers/                One file per system, one responsibility each
+    ManaManager.lua
+    SpellCaster.lua
+    BlockingManager.lua
+    MovementManager.lua
+    TargetManager.lua
+    ClassManager.lua
+    CombatManager.lua
+    DecisionManager.lua
+  Data/
+    Classes/               One file per class. Every ability field carries a Verified flag.
+tests/                     Standalone checks that run a module against fake mana / remotes
+```
+
+---
+
+## How modules communicate
+
+1. **`Main.lua` is the only file that knows about every module.** It creates each one and passes in what it needs:
+   `SpellCaster.new(manaManager)`, `BlockingManager.new(manaManager)`, and so on.
+   Modules never `require` each other directly. That keeps each one testable on its own.
+2. **Commands flow down as method calls.**
+   CombatManager → `ManaManager:PrepareSpell("Gelidus", "Normal", 2.0)`
+3. **Results flow up as signals (events).**
+   `ManaManager.PreparationComplete`, `PreparationChanged`, `BlockingManager.BlockStateChanged`, `SpellCaster.CastFired`
+4. **Each module owns its own remote commands.** Only ManaManager sends `Charge` and `StopCharge`, and only BlockingManager sends `Block` and `Unblock`. Others ask the owner instead of firing the remote themselves.
+5. **Each module owns its own state.** BlockingManager tells ManaManager when a shield is up (`SetShielding`). ManaManager never guesses it.
+
+## Configuration vs logic
+
+- Every module has a `DefaultConfig` table with safe starting values, so it works on its own in tests.
+- `src/Config/*.lua` holds the real game data (spell ranges, remotes, timings).
+- `Main.lua` passes those into each module: `ManaManager.new(Config.Mana)`.
+- To change a number, edit a file in `Config/`. Never edit a module to change a value.
+
+## Confirmed vs unverified
+
+Anything learned from testing goes into `docs/MECHANICS.md` with its status and where it was observed. Code mirrors that:
+
+```lua
+StopChargeBeforeCast = true, -- ASSUMPTION: untested whether a cast works while charging
+```
+
+When something is confirmed, update `MECHANICS.md`, the config value, and the comment, all in the same commit.
+
+---
+
+## Development workflow
+
+- **Test a module alone before wiring it into `Main.lua`.**
+- **One system or one fix per commit**, with a message that says what and why:
+  - `Add BlockingManager with Defend/Preserve purposes`
+  - `ManaManager: cap decay compensation at range ceiling`
+  - `Config: record measured charge rate (≈X mana/s)`
+- **Change one file at a time where possible.** Don't rewrite working modules to add a feature.
+- **Note each version** in `docs/CHANGELOG.md`.
