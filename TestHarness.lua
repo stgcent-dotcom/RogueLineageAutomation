@@ -126,6 +126,33 @@ function TestHarness:_hookRemotes(module, sourceName)
 end
 
 ---------------------------------------------------------------------------
+-- Equip a spell tool if it's in Backpack (game ignores casts on
+-- unequipped tools). Returns true if equipped or already equipped.
+---------------------------------------------------------------------------
+function TestHarness:_ensureEquipped(spellName)
+	if not self.spellCaster then return false end
+	local tool, location = self.spellCaster:ResolveTool(spellName)
+	if not tool then
+		self:_log("Tool not found: " .. spellName)
+		return false
+	end
+	if location == "equipped" then
+		return true
+	end
+	-- Tool is in Backpack — equip it via Humanoid
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		self:_log("No Humanoid — cannot equip " .. spellName)
+		return false
+	end
+	humanoid:EquipTool(tool)
+	self:_log("Equipped " .. spellName .. " from Backpack")
+	task.wait(0.15) -- let the equip replicate
+	return true
+end
+
+---------------------------------------------------------------------------
 -- Wait for PreparationComplete before casting. Kills the charge loop.
 ---------------------------------------------------------------------------
 function TestHarness:_prepareAndCast(spellName, castType)
@@ -133,6 +160,12 @@ function TestHarness:_prepareAndCast(spellName, castType)
 	local sc = self.spellCaster
 	if not mm or not sc then
 		self:_log("Missing ManaManager or SpellCaster")
+		return false
+	end
+
+	-- Equip the tool first — game ignores cast remotes on backpack tools
+	if not self:_ensureEquipped(spellName) then
+		self:_log("Cannot equip " .. spellName .. " — aborting cast")
 		return false
 	end
 
