@@ -250,25 +250,46 @@ function TestHarness:_bindKeyboard()
 		self.ui:SetActiveTest("None")
 	end)
 
-	-- F3: Mana shield (needs spell equipped + mana)
+	-- F3: Mana shield (equip spell + charge mana + block)
 	kb:Bind(Enum.KeyCode.F3, "Mana Shield", function()
 		self:_log("F3: Mana Shield")
 		self.ui:SetActiveTest("Mana Shield")
-		-- Shield requires a spell tool on the character — equip one
+		local mm = self.manaManager
+		local bm = self.blockingManager
+		if not mm or not bm then
+			self:_log("Missing ManaManager or BlockingManager")
+			self.ui:SetActiveTest("None")
+			return
+		end
+		-- Shield requires a spell tool on the character
 		if not self:_ensureEquipped("Gelidus") then
 			self:_log("No spell to equip — shield unavailable")
 			self.ui:SetActiveTest("None")
 			return
 		end
-		if self.blockingManager then
-			local predicted = self.blockingManager:PredictBlockKind()
-			self:_log("Block prediction: " .. tostring(predicted))
-			self.blockingManager:RequestBlock("Defend")
+		-- Shield requires mana above the shield reserve threshold
+		local shieldMin = bm:GetShieldMinMana() or 25
+		local currentMana = mm:GetMana() or 0
+		if currentMana < shieldMin then
+			self:_log(string.format("Mana %d below shield min %d — charging", currentMana, shieldMin))
+			mm:StartCharging("shield prep")
+			local timeout = os.clock() + 10
+			while (mm:GetMana() or 0) < shieldMin and os.clock() < timeout do
+				task.wait(0.1)
+			end
+			mm:StopCharging("shield ready")
+			currentMana = mm:GetMana() or 0
+			if currentMana < shieldMin then
+				self:_log("Could not charge enough mana for shield")
+				self.ui:SetActiveTest("None")
+				return
+			end
 		end
+		local predicted = bm:PredictBlockKind()
+		self:_log("Block prediction: " .. tostring(predicted) .. " (mana " .. tostring(currentMana) .. ")")
+		bm:RequestBlock("Defend")
 		task.wait(3)
-		if self.blockingManager then
-			self.blockingManager:ReleaseBlock()
-		end
+		bm:ReleaseBlock()
 		self.ui:SetActiveTest("None")
 	end)
 
@@ -286,14 +307,71 @@ function TestHarness:_bindKeyboard()
 		self.ui:SetActiveTest("None")
 	end)
 
-	-- F5: Run-cast (mobility + cast)
+	-- F5: Run-cast (charge → physically run via MoveTo → cast while moving)
 	kb:Bind(Enum.KeyCode.F5, "Run-Cast", function()
-		self:_log("F5: Run-Cast")
+		self:_log("F5: Run-Cast (charge → run → cast)")
 		self.ui:SetActiveTest("Run-Cast")
-		self.manaManager:SetMobilityRequired(true)
-		self:_prepareAndCast("Gelidus", "Normal")
-		task.wait(0.5)
-		self.manaManager:SetMobilityRequired(false)
+		local mm = self.manaManager
+		local sc = self.spellCaster
+		if not mm or not sc then
+			self:_log("Missing ManaManager or SpellCaster")
+			self.ui:SetActiveTest("None")
+			return
+		end
+		-- Equip the spell first
+		if not self:_ensureEquipped("Gelidus") then
+			self:_log("Cannot equip Gelidus — aborting run-cast")
+			self.ui:SetActiveTest("None")
+			return
+		end
+		-- Phase 1: Charge mana to cast range (standing still)
+		mm:PrepareSpell("Gelidus", "Normal")
+		local ready = false
+		local conn
+		conn = mm.PreparationComplete:Connect(function(spell, ct)
+			if spell == "Gelidus" and ct == "Normal" then
+				ready = true
+			end
+		end)
+		local _, _, isReady = mm:GetPreparation()
+		if isReady then ready = true end
+		local timeout = os.clock() + 12
+		while not ready and os.clock() < timeout do
+			if not mm:GetPreparation() then break end
+			task.wait(0.05)
+		end
+		conn:Disconnect()
+		if not ready then
+			self:_log("Run-Cast charge timed out")
+			mm:CancelPreparation("timeout")
+			self.ui:SetActiveTest("None")
+			return
+		end
+		-- Phase 2: Mana ready — start running forward, then cast
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+		if not humanoid or not rootPart then
+			self:_log("No Humanoid/RootPart — cannot run")
+			mm:CancelPreparation("no character")
+			self.ui:SetActiveTest("None")
+			return
+		end
+		-- Run forward (look direction, 100 studs ahead)
+		local runTarget = rootPart.Position + rootPart.CFrame.LookVector * 100
+		humanoid:MoveTo(runTarget)
+		self:_log("Running forward — casting while moving")
+		-- Cast while running
+		local ok, err = sc:Cast("Gelidus", "Normal")
+		if ok then
+			self:_log("Run-Cast fired: Gelidus Normal")
+		else
+			self:_log("Run-Cast failed: " .. tostring(err))
+		end
+		-- Let the character run for a bit after the cast, then stop
+		task.wait(1)
+		humanoid:MoveTo(rootPart.Position) -- stop running
+		mm:CancelPreparation("run-cast done")
 		self.ui:SetActiveTest("None")
 	end)
 
