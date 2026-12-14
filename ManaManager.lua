@@ -393,8 +393,8 @@ function ManaManager:_bindAsync(model)
 			self:_warn("%s has no '%s' after %ds; mana is unreadable, module paused", model:GetFullName(), cfg.ManaName, cfg.WaitTimeout)
 			return
 		end
-		if not manaValue:IsA("IntValue") then
-			self:_warn("%s is a %s, expected IntValue; refusing to bind", manaValue:GetFullName(), manaValue.ClassName)
+		if not (manaValue:IsA("IntValue") or manaValue:IsA("NumberValue")) then
+			self:_warn("%s is a %s, expected IntValue or NumberValue; refusing to bind", manaValue:GetFullName(), manaValue.ClassName)
 			return
 		end
 		if not network then
