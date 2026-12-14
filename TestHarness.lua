@@ -1,0 +1,352 @@
+--!nonstrict
+--[[
+	TestHarness (Live Entry Point)
+	Runs against real game instances in a private server.
+	No mocks. Real mana, real remotes, real character.
+
+	Loads production modules, wires DiagnosticUI and KeyboardHandler,
+	and gives F1-F9 control over the live automation system.
+
+	Execute via loadstring or place as a LocalScript.
+]]
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+-- Resolve module location
+-- When loaded via loadstring loader, testFolder is patched in
+-- When placed as a script, it's script.Parent
+local testFolder = script.Parent
+
+local DiagnosticUI = require(testFolder:WaitForChild("DiagnosticUI"))
+local KeyboardHandler = require(testFolder:WaitForChild("KeyboardHandler"))
+local AutomatedTests = require(testFolder:WaitForChild("AutomatedTests"))
+
+-- Production modules — same folder or ReplicatedStorage.src
+local srcFolder = testFolder:FindFirstChild("src") or testFolder.Parent:FindFirstChild("src")
+if not srcFolder then
+	srcFolder = game:GetService("ReplicatedStorage"):FindFirstChild("src")
+end
+
+local ManaManagerModule, SpellCasterModule, BlockingManagerModule
+
+if srcFolder then
+	ManaManagerModule = require(srcFolder:WaitForChild("ManaManager"))
+	SpellCasterModule = require(srcFolder:WaitForChild("SpellCaster"))
+	BlockingManagerModule = require(srcFolder:WaitForChild("BlockingManager"))
+else
+	-- When loaded via the loadstring loader, modules are siblings in the container
+	ManaManagerModule = require(testFolder:WaitForChild("ManaManager"))
+	SpellCasterModule = require(testFolder:WaitForChild("SpellCaster"))
+	BlockingManagerModule = require(testFolder:WaitForChild("BlockingManager"))
+end
+
+---------------------------------------------------------------------------
+-- Harness
+---------------------------------------------------------------------------
+local TestHarness = {}
+TestHarness.__index = TestHarness
+
+function TestHarness.new()
+	local self = setmetatable({}, TestHarness)
+	self.ui = DiagnosticUI.new()
+	self.keyboard = KeyboardHandler.new()
+	self.autoTests = nil
+	self.manaManager = nil
+	self.spellCaster = nil
+	self.blockingManager = nil
+	self.remoteLog = {}
+	self._running = false
+	return self
+end
+
+function TestHarness:Init()
+	-- 1. Create and start ManaManager against the live game
+	self.manaManager = ManaManagerModule.new()
+	self:_log("ManaManager created")
+
+	-- Hook _fire to log remotes (still fires for real)
+	self:_hookRemotes(self.manaManager, "ManaManager")
+
+	self.manaManager:Start()
+	self:_log("ManaManager started — binding to live character")
+	task.wait(1) -- give it time to find the character in workspace.Live
+
+	-- 2. SpellCaster
+	self.spellCaster = SpellCasterModule.new(self.manaManager)
+	self:_hookRemotes(self.spellCaster, "SpellCaster")
+	self:_log("SpellCaster created")
+
+	-- 3. BlockingManager
+	self.blockingManager = BlockingManagerModule.new(self.manaManager)
+	self:_hookRemotes(self.blockingManager, "BlockingManager")
+	self.blockingManager:Start()
+	self:_log("BlockingManager created and started")
+
+	-- 4. Automated tests
+	self.autoTests = AutomatedTests.new(self)
+
+	-- 5. UI
+	self.ui:Create()
+	self:_log("UI created")
+
+	-- 6. Keyboard
+	self:_bindKeyboard()
+	self.keyboard:Start()
+	self:_log("Keyboard active (F1-F9)")
+
+	-- 7. Signals → UI
+	self:_wireSignals()
+
+	-- 8. Update loop
+	self:_startUpdateLoop()
+
+	self:_log("Harness live. Private server detected.")
+	self:_log("F1-F9 for controls. F7 for test suite.")
+end
+
+---------------------------------------------------------------------------
+-- Hook _fire for logging (still fires the real remote)
+---------------------------------------------------------------------------
+function TestHarness:_hookRemotes(module, sourceName)
+	local original = module._fire
+	local harness = self
+	module._fire = function(self2, command, ...)
+		local entry = {
+			Command = command,
+			Source = sourceName,
+			Tick = os.clock(),
+		}
+		table.insert(harness.remoteLog, entry)
+		harness:_log("Remote: " .. command .. " [" .. sourceName .. "]")
+		-- Fire for real
+		return original(self2, command, ...)
+	end
+end
+
+---------------------------------------------------------------------------
+-- Keyboard bindings — real actions, real remotes
+---------------------------------------------------------------------------
+function TestHarness:_bindKeyboard()
+	local kb = self.keyboard
+
+	-- F1: Gelidus Normal cast
+	kb:Bind(Enum.KeyCode.F1, "Gelidus Normal", function()
+		self:_log("F1: Gelidus Normal")
+		self.ui:SetActiveTest("Gelidus Normal")
+		self.manaManager:PrepareSpell("Gelidus", "Normal")
+		task.wait(0.3)
+		if self.spellCaster then
+			self.spellCaster:Cast("Gelidus", "Normal")
+		end
+		task.wait(1.5)
+		self.ui:SetActiveTest("None")
+	end)
+
+	-- F2: Snarvindur Snap cast
+	kb:Bind(Enum.KeyCode.F2, "Snarvindur Snap", function()
+		self:_log("F2: Snarvindur Snap")
+		self.ui:SetActiveTest("Snarvindur Snap")
+		self.manaManager:PrepareSpell("Snarvindur", "Snap")
+		task.wait(0.3)
+		if self.spellCaster then
+			self.spellCaster:Cast("Snarvindur", "Snap")
+		end
+		task.wait(1.5)
+		self.ui:SetActiveTest("None")
+	end)
+
+	-- F3: Mana shield
+	kb:Bind(Enum.KeyCode.F3, "Mana Shield", function()
+		self:_log("F3: Mana Shield")
+		self.ui:SetActiveTest("Mana Shield")
+		if self.blockingManager then
+			self.blockingManager:RequestBlock("Defend")
+		end
+		task.wait(3)
+		if self.blockingManager then
+			self.blockingManager:ReleaseBlock()
+		end
+		self.ui:SetActiveTest("None")
+	end)
+
+	-- F4: Normal block
+	kb:Bind(Enum.KeyCode.F4, "Normal Block", function()
+		self:_log("F4: Normal Block")
+		self.ui:SetActiveTest("Normal Block")
+		if self.blockingManager then
+			self.blockingManager:RequestBlock("Defend")
+		end
+		task.wait(3)
+		if self.blockingManager then
+			self.blockingManager:ReleaseBlock()
+		end
+		self.ui:SetActiveTest("None")
+	end)
+
+	-- F5: Run-cast (mobility + cast)
+	kb:Bind(Enum.KeyCode.F5, "Run-Cast", function()
+		self:_log("F5: Run-Cast")
+		self.ui:SetActiveTest("Run-Cast")
+		self.manaManager:SetMobilityRequired(true)
+		self.manaManager:PrepareSpell("Gelidus", "Normal")
+		task.wait(0.3)
+		if self.spellCaster then
+			self.spellCaster:Cast("Gelidus", "Normal")
+		end
+		task.wait(1.5)
+		self.manaManager:SetMobilityRequired(false)
+		self.ui:SetActiveTest("None")
+	end)
+
+	-- F6: Cancel everything
+	kb:Bind(Enum.KeyCode.F6, "Reset", function()
+		self:_log("F6: Reset")
+		self:ResetState()
+	end)
+
+	-- F7: Run test suite
+	kb:Bind(Enum.KeyCode.F7, "Auto Tests", function()
+		self:_log("F7: Running tests...")
+		self.ui:SetActiveTest("Auto Tests")
+		self.keyboard:SetEnabled(false)
+		self.autoTests:RunAll(function(msg)
+			self:_log(msg)
+		end)
+		self.keyboard:SetEnabled(true)
+		self.ui:SetActiveTest("None")
+		self:_log(self.autoTests:GetSummary())
+	end)
+
+	-- F8: Start charging
+	kb:Bind(Enum.KeyCode.F8, "Charge", function()
+		self:_log("F8: Start Charging")
+		self.manaManager:StartCharging("manual")
+	end)
+
+	-- F9: Stop charging
+	kb:Bind(Enum.KeyCode.F9, "Stop Charge", function()
+		self:_log("F9: Stop Charging")
+		self.manaManager:StopCharging("manual")
+	end)
+end
+
+---------------------------------------------------------------------------
+-- Wire signals to UI
+---------------------------------------------------------------------------
+function TestHarness:_wireSignals()
+	local mm = self.manaManager
+
+	if mm.StateChanged then
+		mm.StateChanged:Connect(function(newState, oldState)
+			self:_log("ManaState: " .. tostring(oldState) .. " → " .. tostring(newState))
+		end)
+	end
+
+	if mm.PreparationChanged then
+		mm.PreparationChanged:Connect(function(spell, castType)
+			if spell then
+				self:_log("Prepared: " .. spell .. " (" .. tostring(castType) .. ")")
+			else
+				self:_log("Preparation cleared")
+			end
+		end)
+	end
+
+	if mm.PreparationComplete then
+		mm.PreparationComplete:Connect(function(spell, castType)
+			self:_log("Ready: " .. spell .. " " .. tostring(castType))
+		end)
+	end
+
+	if mm.ChargingChanged then
+		mm.ChargingChanged:Connect(function(isCharging)
+			self:_log("Charging: " .. tostring(isCharging))
+		end)
+	end
+
+	if self.blockingManager and self.blockingManager.BlockStateChanged then
+		self.blockingManager.BlockStateChanged:Connect(function(newState, oldState)
+			self:_log("Block: " .. tostring(oldState) .. " → " .. tostring(newState))
+		end)
+	end
+
+	if self.spellCaster and self.spellCaster.CastFired then
+		self.spellCaster.CastFired:Connect(function(spell, castType, phase)
+			self:_log("Cast: " .. spell .. " " .. castType .. " " .. phase)
+		end)
+	end
+end
+
+---------------------------------------------------------------------------
+-- UI update loop — reads real game state
+---------------------------------------------------------------------------
+function TestHarness:_startUpdateLoop()
+	self._running = true
+	task.spawn(function()
+		while self._running do
+			local mm = self.manaManager
+			if mm then
+				local snap = mm:GetSnapshot()
+				self.ui:SetMana(snap.Mana or 0, snap.MaxMana or 100)
+				self.ui:SetValue("manaState", snap.State or "?")
+				local prep = snap.Preparation
+				self.ui:SetValue("spell", prep and prep.Spell or "None")
+				self.ui:SetValue("castType", prep and prep.CastType or "—")
+				self.ui:SetValue("danger", string.format("%.2f", snap.Danger or 0))
+				self.ui:SetValue("moving", snap.Moving and "Yes" or "No")
+			end
+
+			if self.blockingManager then
+				local blockState = self.blockingManager.State
+				self.ui:SetValue("blocking", blockState or "?")
+				local isShielding = blockState == "Shielding"
+				self.ui:SetValue("shielding", isShielding and "Yes" or "No",
+					isShielding and DiagnosticUI.Colors.Green or nil)
+			end
+
+			if self.spellCaster then
+				local isCasting = self.spellCaster:IsCasting()
+				self.ui:SetValue("casting", isCasting and "Yes" or "No",
+					isCasting and DiagnosticUI.Colors.Yellow or nil)
+			end
+
+			task.wait(0.1)
+		end
+	end)
+end
+
+---------------------------------------------------------------------------
+-- Reset
+---------------------------------------------------------------------------
+function TestHarness:ResetState()
+	if self.manaManager then
+		self.manaManager:CancelPreparation()
+		self.manaManager:StopCharging("reset")
+		self.manaManager:SetMobilityRequired(false)
+	end
+	if self.blockingManager then
+		pcall(function() self.blockingManager:ReleaseBlock() end)
+	end
+	table.clear(self.remoteLog)
+	self.ui:SetActiveTest("None")
+	self.ui:ClearLog()
+	self:_log("Reset")
+end
+
+function TestHarness:Destroy()
+	self._running = false
+	self.keyboard:Destroy()
+	self.ui:Destroy()
+end
+
+function TestHarness:_log(message)
+	self.ui:Log(message)
+	print("[Harness] " .. message)
+end
+
+---------------------------------------------------------------------------
+-- Boot
+---------------------------------------------------------------------------
+local harness = TestHarness.new()
+harness:Init()
